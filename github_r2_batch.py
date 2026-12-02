@@ -2,11 +2,11 @@
 import csv,json,os,re,time
 from pathlib import Path
 from github_r2_mirror import Mirror,norm,safe
-URL_RE=re.compile(r'https?\?://\S+?\.m3u8(?:\?\S*)?',re.I)
+URL_RE=re.compile(r'https?://\S+?\.m3u8(?:\?\S*)?',re.I)
 def parse_file(path):
  rows=[];pending=''
  for raw in Path(path).read_text(encoding='utf-8-sig',errors='replace').splitlines():
-  line=raw.strip()
+  line=raw.strip().replace(chr(92)+':', ':')
   if not line:continue
   found=list(URL_RE.finditer(line))
   if not found:
@@ -34,5 +34,8 @@ def main():
   result['seconds']=round(time.time()-start,2);results.append(result);Path('reports/results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
  fields=['name','category','episode','url','status','r2_key','playback_url','seconds','error']
  with open('reports/results.csv','w',encoding='utf-8-sig',newline='') as f:w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore');w.writeheader();w.writerows(results)
- ok=sum(r['status']=='success' for r in results);summary={'total':len(results),'successful':ok,'failed':len(results)-ok};Path('reports/summary.json').write_text(json.dumps(summary,indent=2),encoding='utf-8');print(json.dumps(summary))
+ ok=sum(r['status']=='success' for r in results)
+ summary={'total':len(results),'successful':ok,'failed':len(results)-ok}
+ Path('reports/summary.json').write_text(json.dumps(summary,indent=2),encoding='utf-8')
+ print(json.dumps(summary),flush=True)
 if __name__=='__main__':main()
