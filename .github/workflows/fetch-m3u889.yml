@@ -1,0 +1,268 @@
+name: Batch fetch M3U889 videos
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_file:
+        description: "仓库内多地址 TXT 路径"
+        required: true
+        default: "video.txt"
+        type: string
+      video_workers:
+        description: "同时下载的视频数（1-8）"
+        required: true
+        default: "3"
+        type: string
+      segment_threads:
+        description: "每个视频的分片并发数（1-32）"
+        required: true
+        default: "16"
+        type: string
+      duration_seconds:
+        description: "点播填 0；直播填写每条录制秒数"
+        required: true
+        default: "0"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: batch-m3u8-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Install system tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg git-lfs curl jq
+          git lfs install
+
+      - name: Install N_m3u8DL-RE from Linux release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_json="$(curl --fail --show-error --location --retry 3 \
+            -H 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest)"
+          asset_url="$(jq -r '[.assets[] | select(.name | test("linux-x64_.*\\.tar\\.gz$"; "i"))][0].browser_download_url // empty' <<< "$release_json")"
+          if [[ -z "$asset_url" ]]; then
+            echo "Release 中没有 linux-x64_*.tar.gz 资产；可用资产："
+            jq -r '.assets[].name' <<< "$release_json"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/nm3u8"
+          curl --fail --show-error --location --retry 3 "$asset_url" -o "$RUNNER_TEMP/nm3u8/release.tar.gz"
+          tar -xzf "$RUNNER_TEMP/nm3u8/release.tar.gz" -C "$RUNNER_TEMP/nm3u8"
+          binary="$(find "$RUNNER_TEMP/nm3u8" -type f -name 'N_m3u8DL-RE' -print -quit)"
+          if [[ -z "$binary" ]]; then
+            echo "压缩包内未找到 N_m3u8DL-RE："
+            find "$RUNNER_TEMP/nm3u8" -maxdepth 4 -type f -print
+            exit 1
+          fi
+          chmod +x "$binary"
+          sudo install -m 0755 "$binary" /usr/local/bin/N_m3u8DL-RE
+          N_m3u8DL-RE --version
+
+      - name: Parse TXT and download videos concurrently
+        id: batch
+        shell: bash
+        env:
+          INPUT_FILE: ${{ inputs.input_file }}
+          VIDEO_WORKERS: ${{ inputs.video_workers }}
+          SEGMENT_THREADS: ${{ inputs.segment_threads }}
+          DURATION_SECONDS: ${{ inputs.duration_seconds }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import unicodedata
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          source_file = Path(os.environ["INPUT_FILE"])
+          if not source_file.is_file():
+              raise SystemExit(f"找不到仓库内输入文件：{source_file}")
+          workers = os.environ["VIDEO_WORKERS"]
+          threads = os.environ["SEGMENT_THREADS"]
+          duration = os.environ["DURATION_SECONDS"]
+          if not workers.isdecimal() or not 1 <= int(workers) <= 8:
+              raise SystemExit("video_workers 必须是 1 到 8 的整数")
+          if not threads.isdecimal() or not 1 <= int(threads) <= 32:
+              raise SystemExit("segment_threads 必须是 1 到 32 的整数")
+          if not duration.isdecimal():
+              raise SystemExit("duration_seconds 必须是非负整数")
+
+          def safe_name(value):
+              value = unicodedata.normalize("NFKC", value.strip())
+              value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value)
+              value = re.sub(r"\s+", "_", value)
+              value = re.sub(r"_+", "_", value).strip(" ._")
+              return value[:160] or "video"
+
+          entries = []
+          category = ""
+          for line_number, raw in enumerate(source_file.read_text(encoding="utf-8-sig").splitlines(), 1):
+              # Accept backslash separators sometimes added when TXT is copied from chat.
+              line = raw.strip().strip("\\").strip()
+              if not line or line.startswith("#") and "#genre#" not in line.lower():
+                  continue
+              if "#genre#" in line.lower():
+                  category = line.split(",", 1)[0].replace("#genre#", "").strip()
+                  continue
+              if "," not in line:
+                  print(f"[跳过] 第 {line_number} 行缺少逗号分隔", file=sys.stderr)
+                  continue
+              title, raw_url = line.split(",", 1)
+              url = raw_url.strip().replace(r"\:", ":").strip()
+              parsed = urlsplit(url)
+              if parsed.scheme not in ("http", "https") or not parsed.netloc or ".m3u8" not in parsed.path.lower():
+                  print(f"[跳过] 第 {line_number} 行不是有效 M3U8 地址", file=sys.stderr)
+                  continue
+              full_title = f"{category}_{title.strip()}" if category else title.strip()
+              entries.append({"line": line_number, "title": safe_name(full_title), "url": url})
+
+          if not entries:
+              raise SystemExit("TXT 中没有找到有效的“名称,M3U8地址”记录")
+
+          # Avoid overwriting files when input contains duplicate titles.
+          counts = {}
+          for entry in entries:
+              counts[entry["title"]] = counts.get(entry["title"], 0) + 1
+              if counts[entry["title"]] > 1:
+                  entry["title"] += f"_{counts[entry['title']]}"
+
+          Path("media").mkdir(exist_ok=True)
+          output_dir = Path(os.environ["RUNNER_TEMP"]) / "m3u8-batch"
+          output_dir.mkdir(parents=True, exist_ok=True)
+
+          def download(entry):
+              per_video = output_dir / f"item-{entry['line']}"
+              per_video.mkdir(parents=True, exist_ok=True)
+              args = [
+                  "N_m3u8DL-RE", entry["url"], "--save-dir", str(per_video),
+                  "--save-name", entry["title"], "--thread-count", threads,
+                  "--download-retry-count", "5", "--auto-select",
+              ]
+              if duration != "0":
+                  args += ["--live-record-limit", duration]
+              print(f"[开始] 第 {entry['line']} 行: {entry['title']}", flush=True)
+              result = subprocess.run(args, text=True)
+              if result.returncode:
+                  return {**entry, "ok": False, "error": f"downloader exit {result.returncode}"}
+
+              candidates = [p for p in per_video.rglob("*") if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".ts")]
+              if not candidates:
+                  return {**entry, "ok": False, "error": "下载器未生成 mp4/mkv/ts 文件"}
+              inp = max(candidates, key=lambda p: p.stat().st_size)
+              dest = Path("media") / f"{entry['title']}.mp4"
+              temp_dest = dest.with_name(dest.stem + ".trimmed.mp4")
+              # Stream-copy skips the expensive re-encode; the cut aligns to a nearby keyframe.
+              trim = subprocess.run([
+                  "ffmpeg", "-hide_banner", "-nostdin", "-y", "-ss", "30", "-i", str(inp),
+                  "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn", "-c", "copy",
+                  "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+                  str(temp_dest),
+              ], text=True)
+              if trim.returncode:
+                  temp_dest.unlink(missing_ok=True)
+                  return {**entry, "ok": False, "error": f"30-second trim/transcode exit {trim.returncode}"}
+              if not temp_dest.is_file() or temp_dest.stat().st_size == 0:
+                  temp_dest.unlink(missing_ok=True)
+                  return {**entry, "ok": False, "error": "源视频不足 30 秒或剪辑结果为空"}
+              temp_dest.replace(dest)
+              if not dest.is_file() or dest.stat().st_size == 0:
+                  return {**entry, "ok": False, "error": "输出文件为空"}
+              print(f"[完成] {dest} ({dest.stat().st_size} bytes)", flush=True)
+              return {**entry, "ok": True, "file": str(dest), "bytes": dest.stat().st_size}
+
+          results = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=int(workers)) as pool:
+              futures = [pool.submit(download, item) for item in entries]
+              for future in concurrent.futures.as_completed(futures):
+                  try:
+                      results.append(future.result())
+                  except Exception as exc:
+                      results.append({"ok": False, "error": str(exc)})
+
+          results.sort(key=lambda item: item.get("line", 0))
+          Path("batch-report.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+          succeeded = sum(1 for result in results if result.get("ok"))
+          failed = len(results) - succeeded
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"total={len(results)}\nsucceeded={succeeded}\nfailed={failed}\n")
+          print(f"批量结果：总数 {len(results)}，成功 {succeeded}，失败 {failed}")
+          if succeeded == 0:
+              raise SystemExit("所有视频下载失败")
+          PY
+
+      - name: Commit successful videos to Git LFS
+        if: steps.batch.outputs.succeeded != '0'
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git lfs track 'media/*.mp4'
+          git add .gitattributes media/*.mp4 batch-report.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git diff --cached --quiet; then
+            echo "没有生成可提交的新文件"
+            exit 1
+          fi
+          git commit -m "Add batch M3U8 downloads"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin "$BRANCH_NAME"
+            git rebase "origin/$BRANCH_NAME"
+            if git push origin "HEAD:$BRANCH_NAME"; then
+              echo "推送成功"
+              exit 0
+            fi
+            sleep "$((attempt * 3))"
+          done
+          echo "推送重试耗尽；检查 Actions 写入权限和分支保护规则"
+          exit 1
+
+      - name: Write run summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## 批量 M3U8 下载结果"
+            echo "- 输入文件：${{ inputs.input_file }}"
+            echo "- 总数：${{ steps.batch.outputs.total }}"
+            echo "- 成功：${{ steps.batch.outputs.succeeded }}"
+            echo "- 失败：${{ steps.batch.outputs.failed }}"
+            if [[ -f batch-report.json ]]; then
+              echo '```json'
+              cat batch-report.json
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload batch report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3u8-batch-report-${{ github.run_number }}
+          path: batch-report.json
+          if-no-files-found: warn
+          retention-days: 30
