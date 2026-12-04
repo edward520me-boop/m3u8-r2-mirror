@@ -293,8 +293,8 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           if git diff --cached --quiet; then
-            echo "没有生成可提交的新文件"
-            exit 1
+            echo "本批文件已存在且报告无变化，跳过空提交"
+            exit 0
           fi
           git commit -m "Add batch M3U8 downloads"
           for attempt in 1 2 3 4 5; do
@@ -318,7 +318,7 @@ jobs:
           GH_TOKEN: ${{ secrets.BATCH_DISPATCH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           BRANCH_NAME: ${{ github.ref_name }}
-          WORKFLOW_FILE: .github/workflows/fetch-m3u999.yml
+          WORKFLOW_FILE: .github/workflows/fetch-m3u9990.yml
           INPUT_FILE: ${{ inputs.input_file }}
           NEXT_INDEX: ${{ steps.batch.outputs.next_index }}
           BATCH_SIZE: ${{ inputs.batch_size }}
