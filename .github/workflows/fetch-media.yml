@@ -1,0 +1,59 @@
+name: Fetch media
+
+on:
+  workflow_dispatch:
+    inputs:
+      media_url:
+        description: "可直接访问的 HTTPS 媒体地址"
+        required: true
+        type: string
+      filename:
+        description: "保存文件名，例如 movie.mp4"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Download and commit
+        shell: bash
+        env:
+          MEDIA_URL: ${{ inputs.media_url }}
+          FILE_NAME: ${{ inputs.filename }}
+        run: |
+          set -euo pipefail
+
+          case "$MEDIA_URL" in
+            https://*) ;;
+            *) echo "仅接受 HTTPS 地址"; exit 1 ;;
+          esac
+
+          if [[ ! "$FILE_NAME" =~ ^[A-Za-z0-9._-]+\.(mp4|mp3|m4a|aac|mkv|webm|ts)$ ]]; then
+            echo "文件名或扩展名不符合要求"
+            exit 1
+          fi
+
+          mkdir -p media
+          DEST="media/$FILE_NAME"
+
+          curl --fail --show-error --location --retry 2 \
+            --connect-timeout 20 --max-time 3600 \
+            --max-filesize 1800000000 \
+            "$MEDIA_URL" -o "$DEST"
+
+          test -s "$DEST"
+          git lfs install --local
+          git lfs track "$DEST"
+          git add .gitattributes "$DEST"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Add media $FILE_NAME"
+          git push
