@@ -1,0 +1,112 @@
+name: M3U9990 low-disk continuation
+on:
+  workflow_dispatch:
+    inputs:
+      start_index:
+        required: true
+        default: '151'
+        type: string
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: m3u9990-lowdisk-${{ github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          lfs: false
+      - name: Free disk and install tools
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg git-lfs curl jq
+          git lfs install
+          df -h /
+      - name: Install downloader
+        run: |
+          set -euo pipefail
+          j=$(curl -fsSL https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest)
+          u=$(jq -r '[.assets[]|select(.name|test("linux-x64_.*\\.tar\\.gz$";"i"))][0].browser_download_url // empty' <<< "$j")
+          test -n "$u"
+          mkdir -p "$RUNNER_TEMP/nm"
+          curl -fsSL "$u" -o "$RUNNER_TEMP/nm/a.tgz"
+          tar -xzf "$RUNNER_TEMP/nm/a.tgz" -C "$RUNNER_TEMP/nm"
+          b=$(find "$RUNNER_TEMP/nm" -type f -name N_m3u8DL-RE -print -quit)
+          test -n "$b"
+          sudo install -m 0755 "$b" /usr/local/bin/N_m3u8DL-RE
+          rm -rf "$RUNNER_TEMP/nm"
+      - name: Download and trim one item
+        id: batch
+        env:
+          START_INDEX: ${{ inputs.start_index }}
+        run: |
+          set -euo pipefail
+          trap 'rm -rf "$RUNNER_TEMP/one" "$RUNNER_TEMP/nm"; df -h /' EXIT
+          python3 - <<'PY'
+          import os,re,subprocess,unicodedata
+          from pathlib import Path
+          rows=[]; category=''
+          for raw in Path('3.txt').read_text(encoding='utf-8-sig').splitlines():
+              line=raw.strip().strip('\\').strip()
+              if not line or (line.startswith('#') and '#genre#' not in line.lower()): continue
+              if '#genre#' in line.lower(): category=line.split(',',1)[0].replace('#genre#','').strip(); continue
+              if ',' not in line: continue
+              title,raw_url=line.split(',',1); url=raw_url.strip().replace(r'\:',':').strip()
+              if '.m3u8' not in url.lower(): continue
+              title=unicodedata.normalize('NFKC',(category+'_' if category else '')+title.strip())
+              title=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',title)
+              title=re.sub(r'\s+','_',title)[:150]
+              rows.append((category,title.strip(),url))
+          i=int(os.environ['START_INDEX'])
+          if i<1 or i>len(rows): raise SystemExit(f'index {i}; valid total {len(rows)}')
+          category,title,url=rows[i-1]
+          title=(category+'_' if category else '')+title
+          scratch=Path(os.environ['RUNNER_TEMP'])/'one'; scratch.mkdir(parents=True,exist_ok=True)
+          Path('media').mkdir(exist_ok=True)
+          subprocess.run(['N_m3u8DL-RE',url,'--save-dir',str(scratch),'--save-name',title,'--thread-count','8','--download-retry-count','5','--auto-select'],check=True)
+          files=[p for p in scratch.rglob('*') if p.is_file() and p.suffix.lower() in ('.mp4','.mkv','.ts')]
+          if not files: raise SystemExit('No downloaded media file')
+          src=max(files,key=lambda p:p.stat().st_size)
+          out=Path('media')/(title+'.mp4'); tmp=out.with_name(out.stem+'.trimmed.mp4')
+          subprocess.run(['ffmpeg','-hide_banner','-nostdin','-y','-ss','30','-i',str(src),'-map','0:v:0','-map','0:a?','-sn','-dn','-c','copy','-avoid_negative_ts','make_zero','-movflags','+faststart',str(tmp)],check=True)
+          if not tmp.is_file() or not tmp.stat().st_size: raise SystemExit('Trim output empty')
+          tmp.replace(out)
+          Path('new-media.txt').write_text(str(out),encoding='utf-8')
+          nxt=i+1; has_more=nxt<=len(rows)
+          with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:
+              f.write(f'next_index={nxt}\nhas_more={str(has_more).lower()}\n')
+          print(f'OK index={i}/{len(rows)} file={out} bytes={out.stat().st_size}',flush=True)
+          PY
+      - name: Commit this item only
+        run: |
+          set -euo pipefail
+          git lfs track 'media/*.mp4'
+          video=$(cat new-media.txt)
+          git add .gitattributes -- "$video"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Low disk M3U8 item ${{ inputs.start_index }}"
+          git push origin 'HEAD:${{ github.ref_name }}'
+      - name: Dispatch next item after successful commit
+        if: success() && steps.batch.outputs.has_more == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BATCH_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          gh workflow run .github/workflows/fetch-m3u9990-lowdisk.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f "start_index=${{ steps.batch.outputs.next_index }}"
+      - name: Final disk cleanup
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/one" "$RUNNER_TEMP/nm"
+          df -h /
