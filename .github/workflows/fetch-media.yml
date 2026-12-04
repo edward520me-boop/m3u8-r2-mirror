@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       record:
-        description: "粘贴完整记录行，包含标题、集数和 M3U8 地址"
+        description: "粘贴完整记录行，包含名称和 M3U8 地址"
         required: true
         type: string
       threads:
-        description: "分片并发数（建议 8-16）"
+        description: "分片并发数，建议 8-16"
         required: true
         default: "16"
         type: string
       duration_seconds:
-        description: "点播填 0；直播填写录制秒数"
+        description: "点播填 0；直播填录制秒数"
         required: true
         default: "0"
         type: string
@@ -36,14 +36,53 @@ jobs:
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
+          lfs: false
 
-      - name: Install downloader
+      - name: Install FFmpeg and Git LFS
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ffmpeg python3 python3-pip
-          python3 -m pip install --user N_m3u8DL-RE
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y ffmpeg git-lfs curl jq unzip
           git lfs install
+
+      - name: Download N_m3u8DL-RE release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API_URL="https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest"
+          RELEASE_JSON="$(curl --fail --show-error --location "$API_URL")"
+
+          ASSET_URL="$(
+            printf '%s' "$RELEASE_JSON" |
+              jq -r '.assets[]
+                | select(.name | test("linux-x64.*\\.zip$"; "i"))
+                | .browser_download_url' |
+              head -n 1
+          )"
+
+          if [[ -z "$ASSET_URL" || "$ASSET_URL" == "null" ]]; then
+            echo "最新 Release 中没有找到 linux-x64 ZIP 资产"
+            printf '%s' "$RELEASE_JSON" | jq -r '.assets[].name'
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/nm3u8"
+          curl --fail --show-error --location "$ASSET_URL" \
+            -o "$RUNNER_TEMP/nm3u8/release.zip"
+          unzip -q "$RUNNER_TEMP/nm3u8/release.zip" -d "$RUNNER_TEMP/nm3u8"
+
+          BIN="$(find "$RUNNER_TEMP/nm3u8" -type f -name 'N_m3u8DL-RE' -print -quit)"
+          if [[ -z "$BIN" ]]; then
+            echo "压缩包中没有找到 N_m3u8DL-RE 可执行文件"
+            find "$RUNNER_TEMP/nm3u8" -maxdepth 4 -type f -print
+            exit 1
+          fi
+
+          chmod +x "$BIN"
+          sudo install -m 0755 "$BIN" /usr/local/bin/N_m3u8DL-RE
+          N_m3u8DL-RE --version
 
       - name: Parse record
         id: parse
@@ -59,6 +98,7 @@ jobs:
           import os
           import re
           import unicodedata
+          from urllib.parse import urlsplit
 
           record = os.environ["RECORD"].strip()
           threads = os.environ["THREADS"].strip()
@@ -74,29 +114,28 @@ jobs:
               raise SystemExit("记录中没有找到 HTTP/HTTPS 地址")
 
           url = match.group(0).replace(r"\:", ":").rstrip("，,;；)")
-          if ".m3u8" not in url.lower():
-              raise SystemExit("提取到的地址不是 M3U8")
+          parsed = urlsplit(url)
+          if parsed.scheme not in ("http", "https") or not parsed.netloc:
+              raise SystemExit("提取到的视频地址格式无效")
+          if ".m3u8" not in parsed.path.lower():
+              raise SystemExit("提取到的地址路径中没有 .m3u8")
 
-          fields = [
-              x.strip()
-              for x in re.split(r"\t+|\s{2,}", record[:match.start()].strip())
-              if x.strip()
-          ]
-          name = "_".join(fields[:3]) if fields else "video"
-          name = unicodedata.normalize("NFKC", name)
-          name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
-          name = re.sub(r"\s+", "_", name)
-          name = re.sub(r"_+", "_", name).strip(" ._")
-          name = (name[:150] or "video") + ".mp4"
+          # 地址之前的整段名称作为文件名，支持中文和表格字段。
+          raw_name = record[:match.start()].strip()
+          raw_name = re.sub(r"[\t ]+", "_", raw_name)
+          raw_name = unicodedata.normalize("NFKC", raw_name)
+          raw_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name)
+          raw_name = re.sub(r"_+", "_", raw_name).strip(" ._")
+          raw_name = (raw_name[:150] or "video") + ".mp4"
 
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"url={url}\n")
-              f.write(f"filename={name}\n")
-              f.write(f"threads={threads}\n")
-              f.write(f"duration={duration}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"url={url}\n")
+              output.write(f"filename={raw_name}\n")
+              output.write(f"threads={threads}\n")
+              output.write(f"duration={duration}\n")
           PY
 
-      - name: Download M3U8 segments in parallel
+      - name: Download M3U8 in parallel
         shell: bash
         env:
           MEDIA_URL: ${{ steps.parse.outputs.url }}
@@ -105,11 +144,11 @@ jobs:
           DURATION_SECONDS: ${{ steps.parse.outputs.duration }}
         run: |
           set -euo pipefail
-          mkdir -p media tmp
+          mkdir -p media "$RUNNER_TEMP/m3u8-output"
 
           ARGS=(
             "$MEDIA_URL"
-            --save-dir tmp
+            --save-dir "$RUNNER_TEMP/m3u8-output"
             --save-name "${FILE_NAME%.mp4}"
             --thread-count "$THREADS"
             --download-retry-count 5
@@ -122,25 +161,32 @@ jobs:
 
           N_m3u8DL-RE "${ARGS[@]}"
 
-          INPUT_FILE="$(find tmp -type f \( -name '*.mp4' -o -name '*.mkv' -o -name '*.ts' \) -print -quit)"
+          INPUT_FILE="$(
+            find "$RUNNER_TEMP/m3u8-output" -type f \
+              \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.ts' \) \
+              -print -quit
+          )"
+
           if [[ -z "$INPUT_FILE" ]]; then
             echo "下载器结束，但没有找到输出媒体文件"
-            find tmp -maxdepth 4 -type f -print
+            find "$RUNNER_TEMP/m3u8-output" -maxdepth 5 -type f -print
             exit 1
           fi
 
           DEST="media/$FILE_NAME"
-          if [[ "$INPUT_FILE" == *.mp4 ]]; then
+          if [[ "${INPUT_FILE,,}" == *.mp4 ]]; then
             cp "$INPUT_FILE" "$DEST"
           else
             ffmpeg -hide_banner -nostdin -y \
-              -i "$INPUT_FILE" -map 0 -c copy -movflags +faststart "$DEST"
+              -i "$INPUT_FILE" \
+              -map 0 -c copy -movflags +faststart \
+              "$DEST"
           fi
 
           test -s "$DEST"
           ls -lh "$DEST"
 
-      - name: Commit and push with retry
+      - name: Commit and push to Git LFS
         shell: bash
         env:
           BRANCH_NAME: ${{ github.ref_name }}
@@ -154,19 +200,26 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          if git diff --cached --quiet; then
+            echo "没有检测到需要提交的文件变化"
+            exit 1
+          fi
+
           git commit -m "Add video: $FILE_NAME"
 
+          # 下载期间若远端分支有新提交，先 rebase，再尝试推送。
           for attempt in 1 2 3 4 5; do
             git fetch origin "$BRANCH_NAME"
             git rebase "origin/$BRANCH_NAME"
 
             if git push origin "HEAD:$BRANCH_NAME"; then
-              echo "Push succeeded"
+              echo "推送成功"
               exit 0
             fi
 
+            echo "推送遇到远端更新，第 $attempt 次重试"
             sleep "$((attempt * 3))"
           done
 
-          echo "推送多次失败；请检查分支保护规则和 Actions 写入权限"
+          echo "推送重试耗尽；请检查分支保护规则和 Actions 写入权限"
           exit 1
