@@ -1,0 +1,67 @@
+name: Download M3U8 Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      m3u8_url:
+        description: '请输入 m3u8 视频地址'
+        required: true
+        type: string
+      output_name:
+        description: '输出文件名 (不含.mp4后缀)'
+        required: false
+        default: 'video'
+        type: string
+      threads:
+        description: '并发线程数'
+        required: false
+        default: '8'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install m3u8-cli
+        run: |
+          pip install m3u8-cli
+
+      - name: Download and Merge Video
+        env:
+          M3U8_URL: ${{ inputs.m3u8_url }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+          THREADS: ${{ inputs.threads }}
+        run: |
+          mkdir -p downloads
+          # 使用 m3u8-cli 进行多线程下载，-j 指定并发数，-o 指定输出路径
+          m3u8-cli download "$M3U8_URL" \
+            -o "downloads/${OUTPUT_NAME}.mp4" \
+            -j "$THREADS" \
+            --overwrite
+
+      - name: Commit and Push Video
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add downloads/
+          # 仅在文件有实际变化时提交，避免无变更导致报错
+          git diff --staged --quiet || git commit -m "chore: 下载 m3u8 视频 ${OUTPUT_NAME}.mp4"
+          git push
+        env:
+          OUTPUT_NAME: ${{ inputs.output_name }}
