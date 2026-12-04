@@ -1,0 +1,109 @@
+name: Generate video URLs
+
+on:
+  workflow_dispatch:
+    inputs:
+      directory:
+        description: "仓库内视频目录，例如 media"
+        required: true
+        default: "media"
+        type: string
+      base_url:
+        description: "域名，例如 https://cnd.pdds.ccwu.cc"
+        required: true
+        type: string
+      recursive:
+        description: "包含子目录中的视频"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Generate URL list
+        id: generate
+        shell: bash
+        env:
+          VIDEO_DIR: ${{ inputs.directory }}
+          BASE_URL: ${{ inputs.base_url }}
+          RECURSIVE: ${{ inputs.recursive }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from urllib.parse import quote, urlsplit
+
+          root = Path.cwd().resolve()
+          raw_dir = os.environ["VIDEO_DIR"].strip().replace("\\", "/")
+          base = os.environ["BASE_URL"].strip().rstrip("/")
+          recursive = os.environ["RECURSIVE"].lower() == "true"
+
+          parsed = urlsplit(base)
+          if parsed.scheme not in ("http", "https") or not parsed.netloc:
+              raise SystemExit("域名需为完整的 http:// 或 https:// URL")
+          if not raw_dir:
+              raise SystemExit("目录不能为空")
+
+          directory = (root / raw_dir).resolve()
+          if directory != root and root not in directory.parents:
+              raise SystemExit("目录必须位于仓库内")
+          if not directory.is_dir():
+              raise SystemExit(f"目录不存在：{raw_dir}")
+
+          video_exts = {
+              ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv",
+              ".webm", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".3gp",
+              ".ogv", ".vob", ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg",
+          }
+          files = directory.rglob("*") if recursive else directory.glob("*")
+          media = sorted(
+              (p for p in files if p.is_file() and p.suffix.lower() in video_exts),
+              key=lambda p: p.relative_to(directory).as_posix().casefold(),
+          )
+          if not media:
+              raise SystemExit(f"目录中没有找到支持的视频/音频文件：{raw_dir}")
+
+          urls = []
+          for path in media:
+              relative = path.relative_to(root).as_posix()
+              urls.append(base + "/" + quote(relative, safe="/"))
+
+          output = Path("video-urls.txt")
+          output.write_text("\n".join(urls) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"count={len(urls)}\n")
+          print(f"已生成 {len(urls)} 条视频/音频地址：{output}")
+          PY
+
+      - name: Add generated list to run summary
+        shell: bash
+        run: |
+          {
+            echo "## 视频地址列表"
+            echo "- 目录：${{ inputs.directory }}"
+            echo "- 域名：${{ inputs.base_url }}"
+            echo "- 地址数量：${{ steps.generate.outputs.count }}"
+            echo "- 文件：video-urls.txt（见下方 artifact 下载）"
+            echo '```text'
+            cat video-urls.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload URL list
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-urls
+          path: video-urls.txt
+          if-no-files-found: error
+          retention-days: 30
