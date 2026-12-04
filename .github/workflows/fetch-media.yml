@@ -1,15 +1,20 @@
-name: Fetch media
+name: Fetch M3U8 video
 
 on:
   workflow_dispatch:
     inputs:
       media_url:
-        description: "可直接访问的 HTTPS 媒体地址"
+        description: "M3U8 播放地址（HTTPS）"
         required: true
         type: string
       filename:
-        description: "保存文件名，例如 movie.mp4"
+        description: "输出文件名，例如 video.mp4"
         required: true
+        type: string
+      duration_seconds:
+        description: "录制时长（秒）；点播填 0，直播填写正整数"
+        required: true
+        default: "0"
         type: string
 
 permissions:
@@ -18,42 +23,73 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           lfs: true
 
-      - name: Download and commit
+      - name: Install FFmpeg and Git LFS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg git-lfs
+          git lfs install
+
+      - name: Download and commit video
         shell: bash
         env:
           MEDIA_URL: ${{ inputs.media_url }}
           FILE_NAME: ${{ inputs.filename }}
+          DURATION_SECONDS: ${{ inputs.duration_seconds }}
         run: |
           set -euo pipefail
 
-          case "$MEDIA_URL" in
-            https://*) ;;
-            *) echo "仅接受 HTTPS 地址"; exit 1 ;;
-          esac
+          if [[ "$MEDIA_URL" != https://* ]]; then
+            echo "media_url 必须以 https:// 开头"
+            exit 1
+          fi
 
-          if [[ ! "$FILE_NAME" =~ ^[A-Za-z0-9._-]+\.(mp4|mp3|m4a|aac|mkv|webm|ts)$ ]]; then
-            echo "文件名或扩展名不符合要求"
+          if [[ ! "$FILE_NAME" =~ ^[A-Za-z0-9._-]+\.mp4$ ]]; then
+            echo "文件名只允许字母、数字、点、下划线和连字符，并以 .mp4 结尾"
+            exit 1
+          fi
+
+          if [[ ! "$DURATION_SECONDS" =~ ^[0-9]+$ ]]; then
+            echo "duration_seconds 必须是非负整数"
             exit 1
           fi
 
           mkdir -p media
           DEST="media/$FILE_NAME"
 
-          curl --fail --show-error --location --retry 2 \
-            --connect-timeout 20 --max-time 3600 \
-            --max-filesize 1800000000 \
-            "$MEDIA_URL" -o "$DEST"
+          FFMPEG_ARGS=(
+            -hide_banner
+            -nostdin
+            -y
+            -i "$MEDIA_URL"
+          )
+
+          if [[ "$DURATION_SECONDS" != "0" ]]; then
+            FFMPEG_ARGS+=(-t "$DURATION_SECONDS")
+          fi
+
+          FFMPEG_ARGS+=(
+            -c copy
+            -movflags +faststart
+            "$DEST"
+          )
+
+          ffmpeg "${FFMPEG_ARGS[@]}"
 
           test -s "$DEST"
-          git lfs install --local
-          git lfs track "$DEST"
+
+          git lfs track "media/$FILE_NAME"
           git add .gitattributes "$DEST"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Add media $FILE_NAME"
+
+          git commit -m "Add video $FILE_NAME"
           git push
