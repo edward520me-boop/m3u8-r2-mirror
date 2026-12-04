@@ -3,22 +3,27 @@ name: Fetch M3U8 video
 on:
   workflow_dispatch:
     inputs:
-      media_url:
-        description: "M3U8 播放地址（HTTPS）"
+      record:
+        description: "粘贴完整记录行，包含标题、集数和 M3U8 地址"
         required: true
         type: string
-      filename:
-        description: "输出文件名，例如 video.mp4"
+      threads:
+        description: "分片并发数（建议 8-16）"
         required: true
+        default: "16"
         type: string
       duration_seconds:
-        description: "录制时长（秒）；点播填 0，直播填写正整数"
+        description: "点播填 0；直播填写录制秒数"
         required: true
         default: "0"
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: fetch-m3u8-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   fetch:
@@ -29,67 +34,139 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          lfs: true
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
 
-      - name: Install FFmpeg and Git LFS
+      - name: Install downloader
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg git-lfs
+          sudo apt-get install -y ffmpeg python3 python3-pip
+          python3 -m pip install --user N_m3u8DL-RE
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           git lfs install
 
-      - name: Download and commit video
+      - name: Parse record
+        id: parse
         shell: bash
         env:
-          MEDIA_URL: ${{ inputs.media_url }}
-          FILE_NAME: ${{ inputs.filename }}
+          RECORD: ${{ inputs.record }}
+          THREADS: ${{ inputs.threads }}
           DURATION_SECONDS: ${{ inputs.duration_seconds }}
         run: |
           set -euo pipefail
 
-          if [[ "$MEDIA_URL" != https://* ]]; then
-            echo "media_url 必须以 https:// 开头"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os
+          import re
+          import unicodedata
 
-          if [[ ! "$FILE_NAME" =~ ^[A-Za-z0-9._-]+\.mp4$ ]]; then
-            echo "文件名只允许字母、数字、点、下划线和连字符，并以 .mp4 结尾"
-            exit 1
-          fi
+          record = os.environ["RECORD"].strip()
+          threads = os.environ["THREADS"].strip()
+          duration = os.environ["DURATION_SECONDS"].strip()
 
-          if [[ ! "$DURATION_SECONDS" =~ ^[0-9]+$ ]]; then
-            echo "duration_seconds 必须是非负整数"
-            exit 1
-          fi
+          if not threads.isdigit() or not 1 <= int(threads) <= 32:
+              raise SystemExit("threads 请填写 1 到 32")
+          if not duration.isdigit():
+              raise SystemExit("duration_seconds 请填写非负整数")
 
-          mkdir -p media
-          DEST="media/$FILE_NAME"
+          match = re.search(r'https?\\?://[^\s\t<>"]+', record, re.IGNORECASE)
+          if not match:
+              raise SystemExit("记录中没有找到 HTTP/HTTPS 地址")
 
-          FFMPEG_ARGS=(
-            -hide_banner
-            -nostdin
-            -y
-            -i "$MEDIA_URL"
+          url = match.group(0).replace(r"\:", ":").rstrip("，,;；)")
+          if ".m3u8" not in url.lower():
+              raise SystemExit("提取到的地址不是 M3U8")
+
+          fields = [
+              x.strip()
+              for x in re.split(r"\t+|\s{2,}", record[:match.start()].strip())
+              if x.strip()
+          ]
+          name = "_".join(fields[:3]) if fields else "video"
+          name = unicodedata.normalize("NFKC", name)
+          name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+          name = re.sub(r"\s+", "_", name)
+          name = re.sub(r"_+", "_", name).strip(" ._")
+          name = (name[:150] or "video") + ".mp4"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"url={url}\n")
+              f.write(f"filename={name}\n")
+              f.write(f"threads={threads}\n")
+              f.write(f"duration={duration}\n")
+          PY
+
+      - name: Download M3U8 segments in parallel
+        shell: bash
+        env:
+          MEDIA_URL: ${{ steps.parse.outputs.url }}
+          FILE_NAME: ${{ steps.parse.outputs.filename }}
+          THREADS: ${{ steps.parse.outputs.threads }}
+          DURATION_SECONDS: ${{ steps.parse.outputs.duration }}
+        run: |
+          set -euo pipefail
+          mkdir -p media tmp
+
+          ARGS=(
+            "$MEDIA_URL"
+            --save-dir tmp
+            --save-name "${FILE_NAME%.mp4}"
+            --thread-count "$THREADS"
+            --download-retry-count 5
+            --auto-select
           )
 
           if [[ "$DURATION_SECONDS" != "0" ]]; then
-            FFMPEG_ARGS+=(-t "$DURATION_SECONDS")
+            ARGS+=(--live-record-limit "$DURATION_SECONDS")
           fi
 
-          FFMPEG_ARGS+=(
-            -c copy
-            -movflags +faststart
-            "$DEST"
-          )
+          N_m3u8DL-RE "${ARGS[@]}"
 
-          ffmpeg "${FFMPEG_ARGS[@]}"
+          INPUT_FILE="$(find tmp -type f \( -name '*.mp4' -o -name '*.mkv' -o -name '*.ts' \) -print -quit)"
+          if [[ -z "$INPUT_FILE" ]]; then
+            echo "下载器结束，但没有找到输出媒体文件"
+            find tmp -maxdepth 4 -type f -print
+            exit 1
+          fi
+
+          DEST="media/$FILE_NAME"
+          if [[ "$INPUT_FILE" == *.mp4 ]]; then
+            cp "$INPUT_FILE" "$DEST"
+          else
+            ffmpeg -hide_banner -nostdin -y \
+              -i "$INPUT_FILE" -map 0 -c copy -movflags +faststart "$DEST"
+          fi
 
           test -s "$DEST"
+          ls -lh "$DEST"
 
-          git lfs track "media/$FILE_NAME"
-          git add .gitattributes "$DEST"
+      - name: Commit and push with retry
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+          FILE_NAME: ${{ steps.parse.outputs.filename }}
+        run: |
+          set -euo pipefail
+
+          git lfs track "media/*.mp4"
+          git add .gitattributes "media/$FILE_NAME"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git commit -m "Add video $FILE_NAME"
-          git push
+          git commit -m "Add video: $FILE_NAME"
+
+          for attempt in 1 2 3 4 5; do
+            git fetch origin "$BRANCH_NAME"
+            git rebase "origin/$BRANCH_NAME"
+
+            if git push origin "HEAD:$BRANCH_NAME"; then
+              echo "Push succeeded"
+              exit 0
+            fi
+
+            sleep "$((attempt * 3))"
+          done
+
+          echo "推送多次失败；请检查分支保护规则和 Actions 写入权限"
+          exit 1
