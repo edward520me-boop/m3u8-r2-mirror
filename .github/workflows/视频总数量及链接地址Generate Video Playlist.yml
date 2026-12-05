@@ -1,4 +1,4 @@
-name: Generate Video Playlist
+name: 视频总数量及链接地址Generate Video Playlist
 
 on:
   workflow_dispatch: # 支持在页面上手动点击运行
@@ -27,9 +27,9 @@ jobs:
           
           # 生成文件的输出路径
           OUTPUT_FILE="all-vodio.txt"
-          
-          # 写入分类头（必须加上 #genre#）
-          echo "电影专区,#genre#" > "$OUTPUT_FILE"
+          # 用一个临时文件来存视频列表
+          TEMP_FILE="temp_list.txt"
+          > "$TEMP_FILE"
           
           # 设置你的统一域名前缀
           BASE_URL="https://cnd.pdds.ccwu.cc/media/"
@@ -46,14 +46,26 @@ jobs:
               
               # 拼接格式：纯名字,域名+文件名.mp4
               echo "${title},${BASE_URL}${filename}"
-            done >> "$OUTPUT_FILE"
+            done >> "$TEMP_FILE"
           else
             echo "Warning: media directory not found."
           fi
           
+          # 统计总共的视频数量
+          VIDEO_COUNT=$(wc -l < "$TEMP_FILE" | awk '{print $1}')
+          
+          # 将总数写入第一行（纯数字）
+          echo "总数量:$VIDEO_COUNT" > "$OUTPUT_FILE"
+          # 写入分类头
+          echo "电影专区,#genre#" >> "$OUTPUT_FILE"
+          # 把视频列表拼接到后面
+          cat "$TEMP_FILE" >> "$OUTPUT_FILE"
+          
+          # 清理临时文件
+          rm -f "$TEMP_FILE"
+          
           echo "✅ 生成的 all-vodio.txt 预览（前 10 行）："
           head -n 10 "$OUTPUT_FILE"
-          echo "... (total lines: $(wc -l < "$OUTPUT_FILE"))"
 
       - name: Commit and Push
         run: |
