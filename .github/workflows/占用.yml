@@ -1,0 +1,44 @@
+name: Cleanup completed workflow runs
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete all completed workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "Repo: $GH_REPO"
+          echo "Fetching completed runs..."
+
+          # 只取 status 为 completed 的运行（成功、失败、取消等都算 completed，不会碰正在跑的）
+          run_ids=$(gh run list \
+            --repo "$GH_REPO" \
+            --status completed \
+            --limit 1000 \
+            --json databaseId \
+            --jq '.[].databaseId')
+
+          if [ -z "$run_ids" ]; then
+            echo "No completed runs to delete."
+            exit 0
+          fi
+
+          count=$(echo "$run_ids" | wc -l)
+          echo "Found $count completed runs. Deleting..."
+
+          while IFS= read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting run $id"
+            gh run delete "$id" --repo "$GH_REPO" || echo "Failed to delete $id (skipped)"
+          done <<< "$run_ids"
+
+          echo "Cleanup finished."
