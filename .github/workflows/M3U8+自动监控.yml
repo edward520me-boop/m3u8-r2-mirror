@@ -16,7 +16,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: m3u9990-lowdisk-${{ github.repository }}-${{ github.ref_name }}
+  group: m3u8-auto-${{ github.repository }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -95,7 +95,7 @@ jobs:
           echo "BATCH_END=$END" >> "$GITHUB_ENV"
           echo "Will process indexes [$START, $END) of total $TOTAL"
 
-      - name: Process batch items (20 videos)
+      - name: Process batch items
         env:
           START_INDEX: ${{ inputs.start_index }}
           BATCH_SIZE: ${{ inputs.batch_size }}
@@ -117,7 +117,6 @@ jobs:
           if scratch.exists(): shutil.rmtree(scratch)
           scratch.mkdir(parents=True, exist_ok=True)
           
-          # 下载：多线程 8 并发，自动重试
           subprocess.run(
               ['N_m3u8DL-RE', url, '--save-dir', str(scratch), '--save-name', title,
                '--thread-count', '8', '--download-retry-count', '5', '--auto-select'],
@@ -128,7 +127,6 @@ jobs:
               raise SystemExit('No downloaded media file')
           src = max(files, key=lambda p: p.stat().st_size)
           
-          # 剪辑：极速剔除前30秒 (-c copy)
           out = Path('media') / (title + '.mp4')
           tmp = out.with_name(out.stem + '.trimmed.mp4')
           subprocess.run(
@@ -166,14 +164,7 @@ jobs:
           
           if git diff --cached --quiet; then exit 0; fi
           
-          # 生成下一组参数，并写入文件
-          if [ "${{ env.BATCH_END }}" -le "${{ env.TOTAL }}" ]; then
-            echo "${{ env.BATCH_END }}" > next_index.txt
-            echo "${{ inputs.batch_size }}" > next_batch_size.txt
-            git add next_index.txt next_batch_size.txt
-          fi
-          
-          git commit -m "Low disk M3U8 batch [${{ inputs.start_index }} .. $(( ${{ env.BATCH_END }} - 1 ))]"
+          git commit -m "M3U8 batch [${{ inputs.start_index }} .. $(( ${{ env.BATCH_END }} - 1 ))]"
           git pull origin "${{ github.ref_name }}" --rebase
           git push origin "HEAD:${{ github.ref_name }}"
 
@@ -187,3 +178,17 @@ jobs:
           rm -rf ~/.cache/pip || true
           sudo apt-get clean || true
           df -h /
+
+      # 第一重保险：主工作流尝试自己触发下一轮
+      - name: Trigger Next Batch by itself
+        if: success() && env.BATCH_END <= env.TOTAL
+        env:
+          GH_TOKEN: ${{ secrets.BATCH_DISPATCH_TOKEN }}
+        run: |
+          echo "任务成功，尝试自动触发下一轮: ${{ env.BATCH_END }}"
+          sleep 5
+          gh workflow run "fetch-m3u9990-lowdisk.yml" \
+            --repo "${{ github.repository }}" \
+            --ref "${{ github.ref_name }}" \
+            -f "start_index=${{ env.BATCH_END }}" \
+            -f "batch_size=${{ inputs.batch_size }}"
