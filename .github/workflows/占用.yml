@@ -1,4 +1,4 @@
-name: Cleanup completed workflow runs
+name: 清理所有已经完成工作流Cleanup completed workflow runs
 on:
   workflow_dispatch:
 
