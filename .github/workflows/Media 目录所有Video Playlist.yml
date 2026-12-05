@@ -1,0 +1,74 @@
+name: Media 目录所有Video Playlist
+
+on:
+  workflow_dispatch: # 支持在页面上手动点击运行
+  push:
+    branches:
+      - main
+    paths:
+      - 'media/**' # 当 media 目录下有新视频推上来时，自动触发更新
+
+permissions:
+  contents: write
+
+jobs:
+  build-playlist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: false # 不需要拉取 LFS 实体文件，只需要文件名
+
+      - name: Generate all-vodio.txt
+        run: |
+          set -euo pipefail
+          
+          # 生成文件的输出路径
+          OUTPUT_FILE="all-vodio.txt"
+          
+          # 写入分类头（必须加上 #genre#）
+          echo "电影专区,#genre#" > "$OUTPUT_FILE"
+          
+          # 设置你的域名或基础链接前缀（请根据你的实际情况修改这里！）
+          # 这里默认留空，直接输出文件名。如果你有图床或R2域名，请填在这个引号里，比如：BASE_URL="https://vod.example.com/"
+          BASE_URL=""
+          
+          # 检查 media 目录是否存在
+          if [ -d "media" ]; then
+            # 查找 media 目录下所有的 mp4 文件（忽略大小写）
+            find media -type f -iname "*.mp4" | sort | while read -r filepath; do
+              # 获取文件名（不包含 media/ 路径）
+              filename=$(basename "$filepath")
+              
+              # 拼接：文件名,链接
+              # 如果你填了 BASE_URL，链接就会变成 https://你的域名/文件名.mp4
+              echo "${filename},${BASE_URL}${filename}"
+            done >> "$OUTPUT_FILE"
+          else
+            echo "Warning: media directory not found."
+          fi
+          
+          echo "✅ 生成的 all-vodio.txt 内容如下："
+          head -n 10 "$OUTPUT_FILE"
+          echo "... (total lines: $(wc -l < "$OUTPUT_FILE"))"
+
+      - name: Commit and Push
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          
+          git add all-vodio.txt
+          
+          # 如果没有变化就跳过提交
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          
+          git commit -m "Auto-generate all-vodio.txt [skip ci]"
+          
+          # 防止并发冲突
+          git pull origin main --rebase || true
+          git push origin main
