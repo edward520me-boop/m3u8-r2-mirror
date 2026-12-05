@@ -1,7 +1,7 @@
 name: 自动监控Auto Trigger Next Batch
 on:
   workflow_run:
-    workflows: ["M3U9990 low-disk continuation"]
+    workflows: ["M3U8+自动监控"]
     types:
       - completed
 
