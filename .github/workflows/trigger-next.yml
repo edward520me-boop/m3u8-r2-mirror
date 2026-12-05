@@ -1,0 +1,45 @@
+name: 自动监控Auto Trigger Next Batch
+on:
+  workflow_run:
+    workflows: ["M3U9990 low-disk continuation"]
+    types:
+      - completed
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main # 如果你用的是其他分支，请修改此处
+          
+      - name: Read next index and trigger
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f next_index.txt ]; then
+            NEXT=$(cat next_index.txt)
+            SIZE=$(cat next_batch_size.txt)
+            echo "发现下一轮参数: index=$NEXT, size=$SIZE，准备启动..."
+            
+            # 删掉文件防止死循环触发
+            rm next_index.txt next_batch_size.txt
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -u
+            git commit -m "清理接力参数文件 [skip ci]" || true
+            git push origin main || true
+            
+            sleep 5 # 稍作等待，确保锁释放
+            
+            # 启动新任务
+            gh workflow run fetch-m3u9990-lowdisk.yml \
+              --repo "${{ github.repository }}" \
+              --ref main \
+              -f "start_index=$NEXT" \
+              -f "batch_size=$SIZE"
+          else
+            echo "未发现 next_index.txt，表示所有视频已处理完毕！"
+          fi
