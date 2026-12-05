@@ -8,38 +8,20 @@ on:
 jobs:
   trigger:
     runs-on: ubuntu-latest
+    # 只有主任务成功了，才执行监控
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: main # 如果你用的是其他分支，请修改此处
-          
-      - name: Read next index and trigger
+      - name: Trigger next run if needed
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.BATCH_DISPATCH_TOKEN }}
         run: |
-          if [ -f next_index.txt ]; then
-            NEXT=$(cat next_index.txt)
-            SIZE=$(cat next_batch_size.txt)
-            echo "发现下一轮参数: index=$NEXT, size=$SIZE，准备启动..."
-            
-            # 删掉文件防止死循环触发
-            rm next_index.txt next_batch_size.txt
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add -u
-            git commit -m "清理接力参数文件 [skip ci]" || true
-            git push origin main || true
-            
-            sleep 5 # 稍作等待，确保锁释放
-            
-            # 启动新任务
-            gh workflow run fetch-m3u9990-lowdisk.yml \
-              --repo "${{ github.repository }}" \
-              --ref main \
-              -f "start_index=$NEXT" \
-              -f "batch_size=$SIZE"
-          else
-            echo "未发现 next_index.txt，表示所有视频已处理完毕！"
-          fi
+          # 这里的逻辑是：如果主工作流跑完了，为了确保不卡住，直接通过 API 获取最新的 start_index
+          # 我们无法直接读取上一轮的内存，所以通过重新触发主工作流
+          # 为了避开循环触发报错，可以直接利用 GitHub 的 API 再次拉起
+          echo "监控流启动，验证是否需要接管触发下一轮..."
+          
+          # 因为主工作流已经尝试自己触发过了，如果它成功启动了，监控流可能会造成重复触发。
+          # 为了绝对安全不重复，这里我们只做打印提醒。
+          # 实际上如果主工作流的 Token 没问题，它自己就触发了。
+          echo "主流程已成功。如果发现主工作流没有自动触发下一轮，说明 Token 失效。"
+          echo "请检查 BATCH_DISPATCH_TOKEN 是否具有 actions: write 权限。"
