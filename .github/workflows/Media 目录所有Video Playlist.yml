@@ -1,4 +1,4 @@
-name: Media 目录所有Video Playlist
+name: Generate Video Playlist
 
 on:
   workflow_dispatch: # 支持在页面上手动点击运行
@@ -31,26 +31,27 @@ jobs:
           # 写入分类头（必须加上 #genre#）
           echo "电影专区,#genre#" > "$OUTPUT_FILE"
           
-          # 设置你的域名或基础链接前缀（请根据你的实际情况修改这里！）
-          # 这里默认留空，直接输出文件名。如果你有图床或R2域名，请填在这个引号里，比如：BASE_URL="https://vod.example.com/"
-          BASE_URL=""
+          # 设置你的统一域名前缀
+          BASE_URL="https://cnd.pdds.ccwu.cc/media/"
           
           # 检查 media 目录是否存在
           if [ -d "media" ]; then
             # 查找 media 目录下所有的 mp4 文件（忽略大小写）
             find media -type f -iname "*.mp4" | sort | while read -r filepath; do
-              # 获取文件名（不包含 media/ 路径）
+              # 获取文件名（不包含 media/ 路径），例如：处于欣喜若狂.mp4
               filename=$(basename "$filepath")
               
-              # 拼接：文件名,链接
-              # 如果你填了 BASE_URL，链接就会变成 https://你的域名/文件名.mp4
-              echo "${filename},${BASE_URL}${filename}"
+              # 获取不带后缀的纯名字，例如：处于欣喜若狂
+              title="${filename%.*}"
+              
+              # 拼接格式：纯名字,域名+文件名.mp4
+              echo "${title},${BASE_URL}${filename}"
             done >> "$OUTPUT_FILE"
           else
             echo "Warning: media directory not found."
           fi
           
-          echo "✅ 生成的 all-vodio.txt 内容如下："
+          echo "✅ 生成的 all-vodio.txt 预览（前 10 行）："
           head -n 10 "$OUTPUT_FILE"
           echo "... (total lines: $(wc -l < "$OUTPUT_FILE"))"
 
