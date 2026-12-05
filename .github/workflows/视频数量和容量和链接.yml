@@ -1,0 +1,90 @@
+name: 视频数量和容量和链接
+
+on:
+  workflow_dispatch: # 支持在页面上手动点击运行
+  push:
+    branches:
+      - main
+    paths:
+      - 'media/**' # 当 media 目录下有新视频推上来时，自动触发更新
+
+permissions:
+  contents: write
+
+jobs:
+  build-playlist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: true # ⚠️ 注意：这里必须改成 true，否则拉取不到真实文件的体积，只能拿到几百字节的指针文件大小
+
+      - name: Generate all-vodio.txt
+        run: |
+          set -euo pipefail
+          
+          OUTPUT_FILE="all-vodio.txt"
+          TEMP_FILE="temp_list.txt"
+          > "$TEMP_FILE"
+          
+          BASE_URL="https://cnd.pdds.ccwu.cc/media/"
+          
+          if [ -d "media" ]; then
+            # 查找 media 目录下所有的 mp4 文件（忽略大小写）
+            find media -type f -iname "*.mp4" | sort | while read -r filepath; do
+              filename=$(basename "$filepath")
+              title="${filename%.*}"
+              echo "${title},${BASE_URL}${filename}"
+            done >> "$TEMP_FILE"
+          else
+            echo "Warning: media directory not found."
+          fi
+          
+          # 1. 统计总共的视频数量
+          VIDEO_COUNT=$(wc -l < "$TEMP_FILE" | awk '{print $1}')
+          
+          # 2. 统计总容量（单位：字节）
+          # 使用 du 命令统计 media 目录下所有 mp4 文件的总字节数
+          TOTAL_BYTES=$(find media -type f -iname "*.mp4" -print0 | xargs -0 du -cb 2>/dev/null | tail -n 1 | awk '{print $1}')
+          TOTAL_BYTES=${TOTAL_BYTES:-0}
+          
+          # 把字节换算成易读的 MB 或 GB (保留两位小数)
+          TOTAL_SIZE=$(awk -v bytes="$TOTAL_BYTES" 'BEGIN {
+              if (bytes == 0) { print "0 MB" }
+              else if (bytes < 1024*1024*1024) { printf "%.2f MB", bytes/1024/1024 }
+              else { printf "%.2f GB", bytes/1024/1024/1024 }
+          }')
+          
+          # 写入文件
+          # 第一行：总数量
+          echo "总数量: $VIDEO_COUNT 个" > "$OUTPUT_FILE"
+          # 第二行：总容量
+          echo "总容量: $TOTAL_SIZE" >> "$OUTPUT_FILE"
+          # 第三行：分类头
+          echo "电影专区,#genre#" >> "$OUTPUT_FILE"
+          # 拼接列表
+          cat "$TEMP_FILE" >> "$OUTPUT_FILE"
+          
+          rm -f "$TEMP_FILE"
+          
+          echo "✅ 生成的 all-vodio.txt 预览（前 10 行）："
+          head -n 10 "$OUTPUT_FILE"
+
+      - name: Commit and Push
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          
+          git add all-vodio.txt
+          
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          
+          git commit -m "Auto-generate all-vodio.txt with size [skip ci]"
+          
+          git pull origin main --rebase || true
+          git push origin main
